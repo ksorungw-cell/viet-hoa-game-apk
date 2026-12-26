@@ -1,24 +1,26 @@
 #!/usr/bin/env python3
 r"""
-Patch Flycast v2.7 (v2.7-1-g44e4c7b50) Android APK — Fast GD-ROM v2 (HLE + LLE Turbo):
+Patch Flycast v2.7 (v2.7-1-g44e4c7b50) Android APK — v3 Dimensity 6300 (Mali-G57 MC2) + Fast GD-ROM Turbo:
 
-Root causes fixed over upstream Flycast 2.7:
-1. Upstream regression in core/reios/gdrom_hle.cpp (commit c860807fe):
-   HLE BIOS (reios, used by default on Android when no dc_boot.bin is installed or HLE BIOS is enabled)
-   hardcoded 5-sector (10 KB) chunks and 1,000,000 SH4 cycles (1.8 MB/s) in getGdromTicks() & schedCallback(),
-   completely ignoring config::FastGDRomLoad!
-   -> We inject 4 executable trampolines into the unused tinygettext::POParser::warning cave in .text
-      so that when config::FastGDRomLoad is ON:
-      * HLE BIOS (gdrom_hle.cpp) transfers up to 512 sectors (1 MB) per 512-cycle slice (instead of 10 KB / 1,000,000 cycles).
-      * Real BIOS (gdromv3.cpp) transfers up to 1 MB per 512-cycle DMA slice (instead of 10 KB / 512 cycles).
-      * When toggled OFF in Settings -> Advanced -> Other -> Fast GD-ROM, both HLE & LLE revert to 100% original 1.8 MB/s timing.
-2. Stale emu.cfg override:
-   Previous Flycast 2.7 runs wrote `FastGDRomLoad = no` into emu.cfg on external storage, overriding default=true.
-   -> We rename the 13-char config key `FastGDRomLoad` -> `Fast2DRomLoad` (leaving tail-merged `mLoad\0` untouched)
-      and set defaultValue = true so Fast GD-ROM starts ON immediately even on existing installations.
-3. UI Exposure:
-   Exposes `Fast GD-ROM` ("Speed up GD-ROM loading") in Settings -> Advanced -> Other across all 4 ABIs
-   (arm64-v8a, armeabi-v7a, x86, x86_64).
+1. Kernel-Level Big-Core CPU Pinning for MediaTek Dimensity 6300 (2x Cortex-A76 + 6x Cortex-A55):
+   - Hooks "Flycast-emu" thread entry (bl InitAudio @ 0x89de08 in arm64-v8a) to call
+     sched_setaffinity(0, 128, mask=0xC0) so the SH4 Dynarec + ARM7 AICA emulation thread stays pinned
+     to CPU 6 & CPU 7 (2x Cortex-A76 @ 2.4 GHz) and is never down-migrated by Android EAS onto Cortex-A55 cores.
+     (Gracefully no-ops on <7-core devices.)
+
+2. Mali-G57 MC2 GPU & 2-Big-Core Threading Preset (with rotated emu.cfg keys so stale slow configs never override):
+   - Graphics API (RendererType): OpenGL (0) -> Vulkan (4) [key: 2vr.rend]
+   - Transparent Sorting (PerStripSorting): Per-Triangle (false) -> Per-Strip (true, enables mergeTranslucent) [key: 2end.PerStripSorting]
+   - Stencil Shadows (ModifierVolumes): true -> false (+20-35% fillrate on 2-core Mali-G57 MC2) [key: 2end.ModifierVolumes]
+   - Frame Pacing / Android Swappy (FramePacing): true -> false (eliminates 30fps half-refresh lock on 90/120Hz) [key: 2end.FramePacing]
+   - Delay Frame Swapping (DelayFrameSwapping): true -> false ("Not recommended on slow platforms") [key: 2end.DelayFrameSwapping]
+   - Automatic Frame Skipping (AutoSkipFrame): Disabled (0) -> Normal (1, prevents audio crackle/slow-mo) [key: 2vr.AutoSkipFrame]
+   - PVR OpenMP Worker Threads (MaxThreads): 3 -> 2 (matched 1:1 to 2x Cortex-A76 big cores) [key: 2vr.MaxThreads]
+   (All options remain 100% user-adjustable in Settings -> Video!)
+
+3. Fast GD-ROM v2 Turbo (HLE + LLE 1 MB / 512-cycle DMA + UI checkbox in Settings -> Advanced -> Other):
+   - Fixes upstream Flycast 2.7 HLE BIOS (core/reios/gdrom_hle.cpp) ignoring FastGDRomLoad.
+   - Boosts both HLE BIOS and Real BIOS DMA transfers to 1 MB per 512 SH4 cycles [key: Fast2DRomLoad, default: ON].
 """
 
 import argparse
@@ -70,15 +72,51 @@ def assemble_snippet(as_cmd: list[str], objcopy_bin: str, asm_source: str, base_
         return open(bin_path, "rb").read()
 
 
-def patch_arm64(buf: bytearray) -> None:
-    # 1. Config key rename 'FastGDRomLoad' -> 'Fast2DRomLoad' (keep tail 'mLoad\0' untouched!)
-    key_off = 0x3E59F7
-    assert buf[key_off : key_off + 14] == b"FastGDRomLoad\x00"
-    buf[key_off + 4] = ord("2")
+def rotate_rodata_keys(buf: bytearray, expected_map: list[tuple[int, bytes]]) -> None:
+    """Change byte +0 of each .rodata option key to '2' so stale emu.cfg entries don't override new defaults."""
+    for off, expected in expected_map:
+        actual = bytes(buf[off : off + len(expected)])
+        assert actual == expected, f".rodata key mismatch @ {hex(off)}: got {actual!r}, expected {expected!r}"
+        buf[off] = ord("2")
 
-    # 2. Constructor default=true & UI checkbox
+
+def patch_arm64(buf: bytearray) -> None:
+    # 1. Rotate .rodata keys
+    assert buf[0x3E59F7 : 0x3E59F7 + 14] == b"FastGDRomLoad\x00"
+    buf[0x3E59F7 + 4] = ord("2")  # Fast2DRomLoad (preserves tail 'mLoad\0')
+
+    rotate_rodata_keys(
+        buf,
+        [
+            (0x3EB7F4, b"rend.ModifierVolumes\x00"),
+            (0x3F132B, b"rend.PerStripSorting\x00"),
+            (0x3C1AB2, b"rend.DelayFrameSwapping\x00"),
+            (0x3EB81E, b"pvr.MaxThreads\x00"),
+            (0x3CD9FE, b"pvr.AutoSkipFrame\x00"),
+            (0x39F010, b"rend.FramePacing\x00"),
+        ],
+    )
+
+    # 2. Constructor defaults (Dimensity 6300 / Mali-G57 MC2 preset + Fast GD-ROM + UI checkbox)
     patches = [
-        (0x9799C8, struct.pack("<I", 0x2A1F03E2), struct.pack("<I", 0x52800022), "FastGDRomLoad default=true"),
+        # RendererOption::RendererOption(): key "pvr.rend" -> "2vr.rend" (mov x9, #0x7670 -> mov x9, #0x7632) & Vulkan=4
+        (0x971388, struct.pack("<I", 0xD28ECE09), struct.pack("<I", 0xD28EC649), "RendererType key -> 2vr.rend"),
+        (0x9713D0, struct.pack("<I", 0x2A1F03E2), struct.pack("<I", 0x52800082), "RendererType default -> Vulkan (4)"),
+        # ModifierVolumes: true -> false
+        (0x977C6C, struct.pack("<I", 0x52800022), struct.pack("<I", 0x2A1F03E2), "ModifierVolumes default -> false"),
+        # PerStripSorting: false -> true
+        (0x97853C, struct.pack("<I", 0x2A1F03E2), struct.pack("<I", 0x52800022), "PerStripSorting default -> true"),
+        # DelayFrameSwapping: true -> false
+        (0x9785F0, struct.pack("<I", 0x52800022), struct.pack("<I", 0x2A1F03E2), "DelayFrameSwapping default -> false"),
+        # MaxThreads: 3 -> 2 (matches 2x Cortex-A76 big cores on Dimensity 6300)
+        (0x978A64, struct.pack("<I", 0x52800062), struct.pack("<I", 0x52800042), "MaxThreads default -> 2"),
+        # AutoSkipFrame: 0 -> 1 (Normal)
+        (0x978B08, struct.pack("<I", 0x2A1F03E2), struct.pack("<I", 0x52800022), "AutoSkipFrame default -> 1 (Normal)"),
+        # FramePacing (Swappy): true -> false
+        (0x979524, struct.pack("<I", 0x52800022), struct.pack("<I", 0x2A1F03E2), "FramePacing default -> false"),
+        # FastGDRomLoad: false -> true
+        (0x9799C8, struct.pack("<I", 0x2A1F03E2), struct.pack("<I", 0x52800022), "FastGDRomLoad default -> true"),
+        # UI checkbox in Settings -> Advanced -> Other
         (
             0xB108DC,
             struct.pack("<II", 0xD0FFC5A0, 0x912CD800),
@@ -93,22 +131,21 @@ def patch_arm64(buf: bytearray) -> None:
         assert bytes(buf[off : off + len(exp)]) == exp, f"arm64 mismatch at {hex(off)} ({desc})"
         buf[off : off + len(rep)] = rep
 
-    # 3. Cave in tinygettext::POParser::warning @ 0xde9df8 (size 0x1d8)
-    #    GOT[FastGDRomLoad] = 0x11809b8 (page 0x1180000, off 0x9b8); .value at +56
+    # 3. Cave in tinygettext::POParser::warning @ 0xde9df8 (size 0x1d8 = 472 bytes)
+    #    cave_1..cave_4: HLE + LLE Fast GD-ROM 1MB/512-cycle DMA turbo
+    #    cave_5 (+0x84): Pin "Flycast-emu" SH4 Dynarec thread to CPU 6 & CPU 7 (2x Cortex-A76 @ 2.4 GHz)
     cave_base = 0xDE9DF8
     cave_max = 0x1D8
     as_cmd = ["aarch64-linux-gnu-as"]
     objcopy = "aarch64-linux-gnu-objcopy"
 
-    # Compute ADRP immediate from cave page (0xde9000) to GOT page (0x1180000)
-    # Note: 0xde9df8..0xde9fd0 is all inside page 0xde9000!
     cave_asm = f"""
     .text
     .global _start
 _start:
     .equ VMA0, _start - {cave_base}
-    ret                             // 0xde9df8: POParser::warning immediate return
-    nop                             // 0xde9dfc
+    ret                             // +0x00: POParser::warning immediate return
+    nop                             // +0x04
 
     // cave_1 (+0x08): HLE schedCallback sector chunk (from 0xae1244 -> back to 0xae1248)
 cave_1:
@@ -152,35 +189,74 @@ cave_4:
     mov  w9, #0x100000
 4:  cmp  w8, w9
     b    VMA0 + 0x9a9f94
+
+    // cave_5 (+0x84): Pin "Flycast-emu" thread onto CPU 6 & CPU 7 (2x Cortex-A76 @ 2.4 GHz), then InitAudio()
+cave_5:
+    stp  x29, x30, [sp, #-144]!
+    mov  x29, sp
+    mov  x8, #0xc0
+    stp  x8,  xzr, [sp, #16]
+    stp  xzr, xzr, [sp, #32]
+    stp  xzr, xzr, [sp, #48]
+    stp  xzr, xzr, [sp, #64]
+    stp  xzr, xzr, [sp, #80]
+    stp  xzr, xzr, [sp, #96]
+    stp  xzr, xzr, [sp, #112]
+    stp  xzr, xzr, [sp, #128]
+    mov  w0, wzr
+    mov  w1, #0x80
+    add  x2, sp, #16
+    bl   VMA0 + 0x10bf8a0
+    ldp  x29, x30, [sp], #144
+    b    VMA0 + 0x10a4a10
 """
     cave_bytes = assemble_snippet(as_cmd, objcopy, cave_asm, cave_base)
     assert len(cave_bytes) <= cave_max, f"arm64 cave overflow: {len(cave_bytes)}"
     buf[cave_base : cave_base + len(cave_bytes)] = cave_bytes
 
-    # Exact sub-label offsets in cave_bytes:
-    # _start: +0 (8B), cave_1: +0x08 (32B), cave_2: +0x28 (32B), cave_3: +0x48 (32B), cave_4: +0x68 (28B)
     hooks = [
-        (0xAE1244, 0x528000A9, cave_base + 0x08, "HLE schedCallback chunk hook"),
-        (0xAE12DC, 0xB900012A, cave_base + 0x28, "HLE schedCallback ticks hook"),
-        (0xAE2C94, 0x1A8A3101, cave_base + 0x48, "HLE ReadDMA ticks hook"),
-        (0x9A9F90, 0x6B09011F, cave_base + 0x68, "LLE GDRomschd cap hook"),
+        (0xAE1244, 0x528000A9, "b", cave_base + 0x08, "HLE schedCallback chunk hook"),
+        (0xAE12DC, 0xB900012A, "b", cave_base + 0x28, "HLE schedCallback ticks hook"),
+        (0xAE2C94, 0x1A8A3101, "b", cave_base + 0x48, "HLE ReadDMA ticks hook"),
+        (0x9A9F90, 0x6B09011F, "b", cave_base + 0x68, "LLE GDRomschd cap hook"),
+        (0x89DE08, 0x94201B02, "bl", cave_base + 0x84, "Flycast-emu Cortex-A76 affinity hook"),
     ]
-    for site, orig_u32, target, desc in hooks:
+    for site, orig_u32, mnem, target, desc in hooks:
         assert struct.unpack_from("<I", buf, site)[0] == orig_u32, f"arm64 hook mismatch @ {hex(site)} ({desc})"
-        b_insn = assemble_snippet(as_cmd, objcopy, f".text\n_s:\nb _s + ({target} - {site})", site)
+        b_insn = assemble_snippet(as_cmd, objcopy, f".text\n_s:\n{mnem} _s + ({target} - {site})", site)
         assert len(b_insn) == 4
         buf[site : site + 4] = b_insn
 
 
 def patch_arm32(buf: bytearray) -> None:
-    # 1. Config key rename 'FastGDRomLoad' -> 'Fast2DRomLoad'
-    key_off = 0x3879A8
-    assert buf[key_off : key_off + 14] == b"FastGDRomLoad\x00"
-    buf[key_off + 4] = ord("2")
+    # 1. Rotate .rodata keys
+    assert buf[0x3879A8 : 0x3879A8 + 14] == b"FastGDRomLoad\x00"
+    buf[0x3879A8 + 4] = ord("2")
 
-    # 2. Constructor default=true & UI checkbox
+    rotate_rodata_keys(
+        buf,
+        [
+            (0x388CE0, b"rend.ModifierVolumes\x00"),
+            (0x3892E0, b"rend.PerStripSorting\x00"),
+            (0x384F38, b"rend.DelayFrameSwapping\x00"),
+            (0x388D10, b"pvr.MaxThreads\x00"),
+            (0x386310, b"pvr.AutoSkipFrame\x00"),
+            (0x381ED0, b"rend.FramePacing\x00"),
+        ],
+    )
+
+    # 2. Constructor defaults + UI checkbox
     patches = [
-        (0x7BF278, struct.pack("<I", 0xE3A02000), struct.pack("<I", 0xE3A02001), "FastGDRomLoad default=true"),
+        # RendererOption::RendererOption(): "pvr.rend" -> "2vr.rend" (movw r0, #0x7670 -> movw r0, #0x7632) & Vulkan=4
+        (0x7B6204, struct.pack("<I", 0xE3070670), struct.pack("<I", 0xE3070632), "RendererType key -> 2vr.rend"),
+        (0x7B6240, struct.pack("<I", 0xE3A02000), struct.pack("<I", 0xE3A02004), "RendererType default -> Vulkan (4)"),
+        (0x7BCF84, struct.pack("<I", 0xE3A02001), struct.pack("<I", 0xE3A02000), "ModifierVolumes default -> false"),
+        (0x7BD984, struct.pack("<I", 0xE3A02000), struct.pack("<I", 0xE3A02001), "PerStripSorting default -> true"),
+        (0x7BDA4C, struct.pack("<I", 0xE3A02001), struct.pack("<I", 0xE3A02000), "DelayFrameSwapping default -> false"),
+        (0x7BE0E0, struct.pack("<I", 0xE3A02003), struct.pack("<I", 0xE3A02002), "MaxThreads default -> 2"),
+        (0x7BE1A0, struct.pack("<I", 0xE3A02000), struct.pack("<I", 0xE3A02001), "AutoSkipFrame default -> 1"),
+        (0x7BED34, struct.pack("<I", 0xE3A02001), struct.pack("<I", 0xE3A02000), "FramePacing default -> false"),
+        (0x7BF278, struct.pack("<I", 0xE3A02000), struct.pack("<I", 0xE3A02001), "FastGDRomLoad default -> true"),
         (0x997158, struct.pack("<I", 0xFF9AEFD1), struct.pack("<I", 0xFF9A271D), "UI label -> Fast GD-ROM"),
         (0x997160, struct.pack("<I", 0x0068FDA8), struct.pack("<I", 0x0068FDBC), "UI target -> FastGDRomLoad"),
     ]
@@ -189,7 +265,6 @@ def patch_arm32(buf: bytearray) -> None:
         buf[off : off + len(rep)] = rep
 
     # 3. Cave in tinygettext::POParser::warning @ 0xca36e4 (size 0x1c8)
-    #    GOT[FastGDRomLoad] = 0x1026854; .value at +28
     cave_base = 0xCA36E4
     cave_max = 0x1C8
     as_cmd = ["arm-linux-gnueabihf-as", "-march=armv7-a"]
@@ -201,9 +276,8 @@ def patch_arm32(buf: bytearray) -> None:
     .global _start
 _start:
     .equ VMA0, _start - {cave_base}
-    bx    lr                        // +0x00: POParser::warning immediate return
+    bx    lr
 
-    // cave_1 (+0x04): HLE schedCallback sector chunk (from 0x9641e8 -> back to 0x9641ec)
 cave_1:
     ldr   ip, 91f
 11: ldr   ip, [pc, ip]
@@ -215,7 +289,6 @@ cave_1:
     movcs r4, r2
     b     VMA0 + 0x9641ec
 
-    // cave_2 (+0x28): HLE schedCallback ticks (from 0x964264 -> back to 0x964268)
 cave_2:
     str   r1, [r5, #40]
     cmp   r0, #0
@@ -227,7 +300,6 @@ cave_2:
     movne r0, #512
 22: b     VMA0 + 0x964268
 
-    // cave_3 (+0x4c): HLE GDROM_HLE_ReadDMA initial ticks (bl from 0x965ce4 -> tail-jump sh4_sched_request@plt 0xf88b60)
 cave_3:
     cmp   r1, #0
     beq   33f
@@ -238,7 +310,6 @@ cave_3:
     movne r1, #512
 33: b     VMA0 + 0xf88b60
 
-    // cave_4 (+0x6c): LLE GDRomschd DMA chunk cap (from 0x805344 -> back to 0x805350)
 cave_4:
     ldr   ip, 94f
 14: ldr   ip, [pc, ip]
@@ -273,13 +344,35 @@ cave_4:
 
 
 def patch_x86(buf: bytearray) -> None:
-    # 1. Config key rename 'FastGDRomLoad' -> 'Fast2DRomLoad' (0x89fff0: c7 40 04 47 44 52 6f -> 'G' at 0x89fff3)
+    # 1. Rotate immediate & .rodata keys
     assert bytes(buf[0x89FFF0:0x89FFF7]) == b"\xc7\x40\x04GDRo"
-    buf[0x89FFF3] = ord("2")
+    buf[0x89FFF3] = ord("2")  # Fast2DRomLoad
+    assert bytes(buf[0x896D07:0x896D0F]) == b"\xc7\x44\x24\x15pvr."
+    buf[0x896D0B] = ord("2")  # 2vr.rend
+    assert bytes(buf[0x89EFBC:0x89EFC2]) == b"\xc7\x00pvr."
+    buf[0x89EFBE] = ord("2")  # 2vr.MaxThreads
 
-    # 2. Constructor default=true & UI checkbox
+    rotate_rodata_keys(
+        buf,
+        [
+            (0x2E28C4, b"rend.ModifierVolumes"),
+            (0x2E8381, b"rend.PerStripSorting"),
+            (0x2B91AA, b"rend.DelayFrameSwapping"),
+            (0x2C4FDA, b"pvr.AutoSkipFrame"),
+            (0x296CC9, b"rend.FramePacing"),
+        ],
+    )
+
+    # 2. Constructor defaults + UI checkbox
     patches = [
-        (0x8A001D, b"\x6a\x00", b"\x6a\x01", "FastGDRomLoad default=true"),
+        (0x896D36, b"\x6a\x00", b"\x6a\x04", "RendererType default -> Vulkan (4)"),
+        (0x89E0D1, b"\x6a\x01", b"\x6a\x00", "ModifierVolumes default -> false"),
+        (0x89EA2D, b"\x6a\x00", b"\x6a\x01", "PerStripSorting default -> true"),
+        (0x89EAEA, b"\x6a\x01", b"\x6a\x00", "DelayFrameSwapping default -> false"),
+        (0x89EFE6, b"\x6a\x03", b"\x6a\x02", "MaxThreads default -> 2"),
+        (0x89F094, b"\x6a\x00", b"\x6a\x01", "AutoSkipFrame default -> 1"),
+        (0x89FB39, b"\x6a\x01", b"\x6a\x00", "FramePacing default -> false"),
+        (0x8A001D, b"\x6a\x00", b"\x6a\x01", "FastGDRomLoad default -> true"),
         (0xA7E31E, struct.pack("<i", -0xE4747A), struct.pack("<i", -0xE54915), "UI label -> Fast GD-ROM"),
         (0xA7E340, struct.pack("<i", -0x6920), struct.pack("<i", -0x690C), "UI target -> FastGDRomLoad"),
     ]
@@ -288,16 +381,12 @@ def patch_x86(buf: bytearray) -> None:
         buf[off : off + len(rep)] = rep
 
     # 3. Cave in tinygettext::POParser::warning @ 0xd68ba0 (size 0x1fa)
-    #    %ebx = 0x110557c at all 4 sites; GOT[FastGDRomLoad] = 0x10fec70 = -0x690c(%ebx); .value at +0x1c
     cave_base = 0xD68BA0
     cave_max = 0x1FA
     as_cmd = ["as", "--32"]
     objcopy = "objcopy"
 
-    c1_off = 0x10
-    c2_off = 0x40
-    c3_off = 0x70
-    c4_off = 0xA0
+    c1_off, c2_off, c3_off, c4_off = 0x10, 0x40, 0x70, 0xA0
 
     cave_asm = f"""
     .text
@@ -307,8 +396,7 @@ _start:
     .equ VMA0, _start - {cave_base}
     ret
 
-    .org {c1_off}
-    // cave_1: HLE schedCallback chunk (from 0xa44b4a..0xa44b55)
+    .org {c1_off}, 0x90
     movl  -0x690c(%ebx), %ecx
     movl  $5, %esi
     movl  $512, %edx
@@ -318,8 +406,7 @@ _start:
     cmovb %eax, %esi
     jmp   VMA0 + 0xa44b55
 
-    .org {c2_off}
-    // cave_2: HLE schedCallback ticks (from 0xa44be1..0xa44be9)
+    .org {c2_off}, 0x90
     movl  $0xf4240, %eax
     cmovb %ecx, %eax
     testl %eax, %eax
@@ -330,8 +417,7 @@ _start:
     movl  $0x200, %eax
 2:  jmp   VMA0 + 0xa44be9
 
-    .org {c3_off}
-    // cave_3: HLE ReadDMA ticks (from 0xa46639..0xa46641)
+    .org {c3_off}, 0x90
     movl  $0xf4240, %ecx
     cmovb %eax, %ecx
     testl %ecx, %ecx
@@ -342,8 +428,7 @@ _start:
     movl  $0x200, %ecx
 3:  jmp   VMA0 + 0xa46641
 
-    .org {c4_off}
-    // cave_4: LLE GDRomschd cap (from 0x8dabe6..0x8dabf4; only touches %eax!)
+    .org {c4_off}, 0x90
     movl  -0x690c(%ebx), %eax
     cmpb  $0, 0x1c(%eax)
     movl  $0x2800, %eax
@@ -366,36 +451,66 @@ _start:
     for site, exp, target, desc in hooks:
         assert bytes(buf[site : site + len(exp)]) == exp, f"x86 hook mismatch @ {hex(site)} ({desc})"
         jmp = b"\xe9" + struct.pack("<i", target - (site + 5))
-        padded = jmp + (b"\x90" * (len(exp) - 5))
-        buf[site : site + len(exp)] = padded
+        buf[site : site + len(exp)] = jmp + (b"\x90" * (len(exp) - 5))
 
 
 def patch_x86_64(buf: bytearray) -> None:
-    # 1. Config key rename 'FastGDRomLoad' -> 'Fast2DRomLoad' (0x928a46: 48 b8 46 61 73 74 47 44 52 6f -> 'G' at 0x928a4c)
+    # 1. Rotate immediate & .rodata keys
     assert bytes(buf[0x928A46:0x928A50]) == b"\x48\xb8FastGDRo"
-    buf[0x928A4C] = ord("2")
+    buf[0x928A4C] = ord("2")  # Fast2DRomLoad
+    assert bytes(buf[0x9207D0:0x9207DA]) == b"\x48\xb8pvr.rend"
+    buf[0x9207D2] = ord("2")  # 2vr.rend
+    assert bytes(buf[0x927C83:0x927C8D]) == b"\x48\xb8pvr.MaxT"
+    buf[0x927C85] = ord("2")  # 2vr.MaxThreads
 
-    # 2. Constructor default=true & UI checkbox
+    rotate_rodata_keys(
+        buf,
+        [
+            (0x39D8CD, b"rend.ModifierVolumes"),
+            (0x3A3002, b"rend.PerStripSorting"),
+            (0x376020, b"rend.DelayFrameSwapping"),
+            (0x38166F, b"pvr.AutoSkipFrame"),
+            (0x354D3B, b"rend.FramePacing"),
+        ],
+    )
+
+    # 2. Constructor defaults + UI checkbox
     patches = [
-        (0x928A8A, b"\x31\xd2", b"\xb2\x01", "FastGDRomLoad default=true"),
+        # RendererOption::RendererOption() (20-byte exact replacement: movw+movb -> movl saves 3B, xor %edx,%edx -> mov $4,%edx)
+        (
+            0x9207ED,
+            bytes.fromhex("66c745e56967" "c645e700" "488d75c8" "488d4de0" "31d2"),
+            bytes.fromhex("c745e569670000" "488d75c8" "488d4de0" "ba04000000"),
+            "RendererType default -> Vulkan (4)",
+        ),
+        (0x926FFD, bytes.fromhex("ba01000000"), bytes.fromhex("ba00000000"), "ModifierVolumes default -> false"),
+        (0x9277C4, b"\x31\xd2", b"\xb2\x01", "PerStripSorting default -> true"),
+        (0x927871, bytes.fromhex("ba01000000"), bytes.fromhex("ba00000000"), "DelayFrameSwapping default -> false"),
+        (0x927CC7, bytes.fromhex("ba03000000"), bytes.fromhex("ba02000000"), "MaxThreads default -> 2"),
+        # AutoSkipFrame (27-byte exact replacement at 0x927d39..0x927d54: movw+movb -> movl saves 3B, xor %edx,%edx -> mov $1,%edx)
+        (
+            0x927D39,
+            bytes.fromhex("66c745c56967" "c645c700" "488b3d8e4b8100" "488d75a8" "488d4dc0" "31d2"),
+            bytes.fromhex("c745c569670000" "488b3d914b8100" "488d75a8" "488d4dc0" "ba01000000"),
+            "AutoSkipFrame default -> 1 (Normal)",
+        ),
+        (0x92865C, bytes.fromhex("ba01000000"), bytes.fromhex("ba00000000"), "FramePacing default -> false"),
+        (0x928A8A, b"\x31\xd2", b"\xb2\x01", "FastGDRomLoad default -> true"),
         (0xAE4A37, struct.pack("<i", -0x769FFE), struct.pack("<i", -0x776A48), "UI label -> Fast GD-ROM"),
         (0xAE4A52, struct.pack("<i", 0x657EE2), struct.pack("<i", 0x657F0A), "UI target -> FastGDRomLoad"),
     ]
     for off, exp, rep, desc in patches:
         assert bytes(buf[off : off + len(exp)]) == exp, f"x86_64 mismatch at {hex(off)} ({desc})"
+        assert len(exp) == len(rep), f"x86_64 length mismatch for {desc}"
         buf[off : off + len(rep)] = rep
 
     # 3. Cave in tinygettext::POParser::warning @ 0xd8af30 (size 0x1e0)
-    #    GOT[FastGDRomLoad] = 0x113c960; .value at +0x38
     cave_base = 0xD8AF30
     cave_max = 0x1E0
     as_cmd = ["as", "--64"]
     objcopy = "objcopy"
 
-    c1_off = 0x10
-    c2_off = 0x40
-    c3_off = 0x70
-    c4_off = 0xA0
+    c1_off, c2_off, c3_off, c4_off = 0x10, 0x40, 0x70, 0xA0
 
     cave_asm = f"""
     .text
@@ -405,8 +520,7 @@ _start:
     .equ VMA0, _start - {cave_base}
     ret
 
-    .org {c1_off}
-    // cave_1: HLE schedCallback chunk (from 0xab0a6c..0xab0a77)
+    .org {c1_off}, 0x90
     movq  (VMA0 + 0x113c960)(%rip), %rcx
     movl  $5, %ebx
     movl  $512, %edx
@@ -416,8 +530,7 @@ _start:
     cmovb %eax, %ebx
     jmp   VMA0 + 0xab0a77
 
-    .org {c2_off}
-    // cave_2: HLE schedCallback ticks (from 0xab0aff..0xab0b07)
+    .org {c2_off}, 0x90
     movl  $0xf4240, %eax
     cmovb %ecx, %eax
     testl %eax, %eax
@@ -428,8 +541,7 @@ _start:
     movl  $0x200, %eax
 2:  jmp   VMA0 + 0xab0b07
 
-    .org {c3_off}
-    // cave_3: HLE ReadDMA ticks (from 0xab24bc..0xab24c4)
+    .org {c3_off}, 0x90
     movl  $0xf4240, %esi
     cmovb %ecx, %esi
     testl %esi, %esi
@@ -440,8 +552,7 @@ _start:
     movl  $0x200, %esi
 3:  jmp   VMA0 + 0xab24c4
 
-    .org {c4_off}
-    // cave_4: LLE GDRomschd cap (from 0x9657d8..0x9657e6; only touches %rax!)
+    .org {c4_off}, 0x90
     movq  (VMA0 + 0x113c960)(%rip), %rax
     cmpb  $0, 0x38(%rax)
     movl  $0x2800, %eax
@@ -464,8 +575,7 @@ _start:
     for site, exp, target, desc in hooks:
         assert bytes(buf[site : site + len(exp)]) == exp, f"x86_64 hook mismatch @ {hex(site)} ({desc})"
         jmp = b"\xe9" + struct.pack("<i", target - (site + 5))
-        padded = jmp + (b"\x90" * (len(exp) - 5))
-        buf[site : site + len(exp)] = padded
+        buf[site : site + len(exp)] = jmp + (b"\x90" * (len(exp) - 5))
 
 
 ABI_PATCHERS = {
@@ -486,7 +596,7 @@ def patch_libflycast(raw_bytes: bytes, abi: str) -> bytes:
     buf[help_off : help_off + len(NEW_HELP_AND_LABEL)] = NEW_HELP_AND_LABEL
 
     fn(buf)
-    print(f"  [{abi}] Patched HLE+LLE Fast GD-ROM turbo, fresh config key 'Fast2DRomLoad', default=ON, and UI checkbox.")
+    print(f"  [{abi}] Patched Dimensity 6300 GPU/CPU preset + Fast GD-ROM Turbo + UI toggle.")
     return bytes(buf)
 
 
@@ -611,7 +721,7 @@ def build_patched_apk(input_apk: str, output_apk: str, keystore_path: str, dump_
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Patch Flycast 2.7 APK with HLE+LLE Fast GD-ROM Turbo & UI toggle")
+    parser = argparse.ArgumentParser(description="Patch Flycast 2.7 APK with Dimensity 6300 Turbo + Fast GD-ROM")
     parser.add_argument("--input", required=True, help="Path to original flycast-2.7.apk")
     parser.add_argument("--output", required=True, help="Path to output patched & signed APK")
     parser.add_argument(

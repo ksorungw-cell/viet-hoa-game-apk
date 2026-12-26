@@ -12,12 +12,12 @@ Bộ công cụ & quy trình tự động **Việt hóa Game / Ứng dụng Andr
   - Tạo mới 4 bộ font Bitmap Unicode tiếng Việt sắc nét (`NotoSans-Bold` đầy đủ 299 ký tự hoa/thường có dấu tại `font_jp_1_0`, `1_5`, `2_0`, `big`).
   - Sửa lỗi nén `libstub.so` & bật `extractNativeLibs="true"`, căn chỉnh `zipalign` và ký chuẩn **RSA-2048 (v1 + v2 + v3)**.
 
-### 2. **Flycast v2.7 (`v2.7-1-g44e4c7b50`) — Giả Lập Dreamcast Mod Fast GD-ROM**
+### 2. **Flycast v2.7 (`v2.7-1-g44e4c7b50`) — Giả Lập Dreamcast Mod Fast GD-ROM + Tối Ưu Dimensity 6300**
 - 📥 **[TẢI NGAY Flycast_v2.7_FastGDROM_Universal.apk (35 MB)](https://github.com/ksorungw-cell/viet-hoa-game-apk/raw/main/releases/Flycast_v2.7_FastGDROM_Universal.apk)**
 - **Chi tiết bản Mod (`emulators/flycast/`):**
-  - **Bật sẵn mặc định `Fast GD-ROM`** (`config::FastGDRomLoad = true`), bỏ qua giới hạn đọc đĩa `1.8 MB/s` (trả về `512` chu kỳ SH4 mỗi lần truyền DMA), tăng tốc vượt trội màn hình chờ tải game Dreamcast.
-  - **Thêm nút bật/tắt `Fast GD-ROM`** trực tiếp trong menu **Settings → Advanced → Other** (hỗ trợ cả lưu cấu hình riêng từng game **Make Game Config** nếu gặp game kén tốc độ đọc đĩa).
-  - Patch đầy đủ cả 4 kiến trúc (`arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64`), giữ nguyên toàn bộ thư viện hook gốc, căn chỉnh `zipalign` và ký chuẩn **RSA-2048 (v1 + v2 + v3)**.
+  - **Tối ưu chuyên sâu cho chip MediaTek Dimensity 6300 (`2× Cortex-A76 + Mali-G57 MC2`):** Khóa luồng giả lập SH4 lên cụm nhân lớn `Cortex-A76` (`CPU 6–7`), mặc định **Vulkan + Per-Strip Draw Merging**, đặt `MaxThreads = 2`, `AutoSkipFrame = Normal`, tắt `Stencil Shadows / Swappy Frame Pacing / Delay Swap` (áp dụng ngay lập tức kể cả khi đã có `emu.cfg` cũ).
+  - **Fast GD-ROM Turbo (HLE + BIOS thật):** Sửa lỗi `gdrom_hle.cpp` của Flycast 2.7 và nâng khối truyền DMA lên **`1 MB / 512 chu kỳ`**, bật sẵn `ON` kèm nút bật/tắt tại **Settings → Advanced → Other → `Fast GD-ROM`**.
+  - Patch đủ 4 kiến trúc (`arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64`), căn chỉnh `zipalign` và ký chuẩn **RSA-2048 (v1 + v2 + v3)**.
 
 ---
 
