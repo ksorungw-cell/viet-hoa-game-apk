@@ -2,6 +2,16 @@
 
 Bộ công cụ & quy trình tự động **Việt hóa Game / Ứng dụng Android (`.apk`)**, đồng thời tự động nâng cấp tương thích **Android 11 → Android 16+** (mọi dòng chip 32-bit / 64-bit và kernel trang nhớ 16KB).
 
+## 🕹️ Bản Game Đã Việt Hóa Hoàn Chỉnh
+
+### 1. **EDGE v4.0.1 Full — Việt Hóa 100% (Android 11 – 16+)**
+- 📥 **[TẢI NGAY EDGE_v4.0.1_VietHoa_Universal.apk (33 MB)](https://github.com/ksorungw-cell/viet-hoa-game-apk/raw/main/releases/EDGE_v4.0.1_VietHoa_Universal.apk)**
+- **Chi tiết bản Việt hóa (`games/edge/`):**
+  - Việt hóa toàn bộ 89 mục menu, hướng dẫn điều khiển, bảng tổng kết màn, xếp hạng và thông báo hệ thống (`assets/text_edge_jp.bin` + `libcgame.so`), giữ nguyên 6 ngôn ngữ phụ (`English`, `Français`, `Deutsch`, `Español`, `Italiano`, `Português`).
+  - Tự động khởi động vào **Tiếng Việt** ngay lần mở đầu tiên trên mọi máy.
+  - Tạo mới 4 bộ font Bitmap Unicode tiếng Việt sắc nét (`NotoSans-Bold` đầy đủ 299 ký tự hoa/thường có dấu tại `font_jp_1_0`, `1_5`, `2_0`, `big`).
+  - Sửa lỗi nén `libstub.so` & bật `extractNativeLibs="true"`, căn chỉnh `zipalign` và ký chuẩn **RSA-2048 (v1 + v2 + v3)**.
+
 ---
 
 ## 📤 Tải file Game APK lên để Việt hóa nhanh
