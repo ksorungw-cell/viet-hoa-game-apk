@@ -1,0 +1,136 @@
+name: Việt Hóa Game APK Tự Động
+
+on:
+  push:
+    paths:
+      - 'uploads/*.apk'
+  workflow_dispatch:
+    inputs:
+      apk_source:
+        description: 'Đường dẫn file APK trong repo (vd: uploads/game.apk) hoặc link tải trực tiếp (https://...)'
+        required: true
+        default: 'uploads/'
+      translation_engine:
+        description: 'Bộ máy dịch tiếng Việt'
+        required: true
+        default: 'google'
+        type: choice
+        options:
+          - google
+          - gemini
+      inject_vietnamese_font:
+        description: 'Tự động nhúng font Noto Sans tiếng Việt (chống lỗi ô vuông / vỡ dấu trong game)'
+        required: false
+        default: false
+        type: boolean
+      include_smali:
+        description: 'Dịch cả chuỗi cứng bên trong mã Smali (classes.dex)'
+        required: false
+        default: false
+        type: boolean
+      include_unity_metadata:
+        description: 'Dịch cả file global-metadata.dat (dành cho game Unity IL2CPP)'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  viethoa-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cài đặt Java 17, Python 3 & Font Tiếng Việt
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y openjdk-17-jdk-headless fonts-noto-core curl jq aapt zipalign apksigner
+
+      - name: Cài đặt Apktool bản mới nhất & Android Build-Tools
+        run: |
+          mkdir -p "$HOME/bin"
+          APKTOOL_VER="2.10.0"
+          curl -fsSL "https://raw.githubusercontent.com/iBotPeaches/Apktool/master/scripts/linux/apktool" -o "$HOME/bin/apktool"
+          curl -fsSL "https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VER}/apktool_${APKTOOL_VER}.jar" -o "$HOME/bin/apktool.jar"
+          chmod +x "$HOME/bin/apktool"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          if [ -n "${ANDROID_HOME:-}" ] && [ -d "$ANDROID_HOME/build-tools" ]; then
+            LATEST_BT=$(ls -1 "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)
+            if [ -n "$LATEST_BT" ]; then
+              echo "$ANDROID_HOME/build-tools/$LATEST_BT" >> "$GITHUB_PATH"
+            fi
+          fi
+
+      - name: Xác định file APK đầu vào
+        id: target
+        run: |
+          mkdir -p input_apk output_apk
+          SRC="${{ github.event.inputs.apk_source }}"
+          if [ -z "$SRC" ] || [ "$SRC" = "uploads/" ]; then
+            APK_FILE=$(find uploads -maxdepth 1 -type f -name "*.apk" | head -n 1 || true)
+            if [ -z "$APK_FILE" ]; then
+              echo "::error::Không tìm thấy file .apk nào trong thư mục uploads/!"
+              exit 1
+            fi
+          elif [[ "$SRC" =~ ^https?:// ]]; then
+            APK_FILE="input_apk/downloaded_game.apk"
+            curl -fL "$SRC" -o "$APK_FILE"
+          else
+            APK_FILE="$SRC"
+          fi
+
+          if [ ! -f "$APK_FILE" ]; then
+            echo "::error::Không tìm thấy file APK tại: $APK_FILE"
+            exit 1
+          fi
+
+          BASENAME=$(basename "$APK_FILE" .apk)
+          OUT_APK="output_apk/${BASENAME}_VietHoa_Universal.apk"
+          echo "apk_file=$APK_FILE" >> "$GITHUB_OUTPUT"
+          echo "base_name=$BASENAME" >> "$GITHUB_OUTPUT"
+          echo "out_apk=$OUT_APK" >> "$GITHUB_OUTPUT"
+
+      - name: Chạy Việt hóa & Đóng gói APK chuẩn Android 11–16+
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          EXTRA_FLAGS=()
+          ENGINE="${{ github.event.inputs.translation_engine || 'google' }}"
+          if [ "${{ github.event.inputs.include_smali }}" = "true" ]; then
+            EXTRA_FLAGS+=(--include-smali)
+          fi
+          if [ "${{ github.event.inputs.include_unity_metadata }}" != "false" ]; then
+            EXTRA_FLAGS+=(--include-unity-metadata)
+          fi
+          if [ "${{ github.event.inputs.inject_vietnamese_font }}" = "true" ]; then
+            VI_FONT=$(find /usr/share/fonts -name "NotoSans-Regular.ttf" | head -n 1 || true)
+            if [ -n "$VI_FONT" ]; then
+              EXTRA_FLAGS+=(--font "$VI_FONT")
+            fi
+          fi
+
+          python3 viethoa_apk.py auto "${{ steps.target.outputs.apk_file }}" \
+            -o "${{ steps.target.outputs.out_apk }}" \
+            -w work/job \
+            --engine "$ENGINE" \
+            "${EXTRA_FLAGS[@]}"
+
+          cp work/job/dictionary_vi.json "output_apk/${{ steps.target.outputs.base_name }}_dictionary_vi.json"
+
+      - name: Tải lên Artifact kết quả (APK Việt hóa + Từ điển JSON)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.target.outputs.base_name }}-VietHoa-APK
+          path: output_apk/*
+
+      - name: Phát hành APK Việt hóa lên GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="viethoa-build-${{ github.run_number }}"
+          gh release create "$TAG" output_apk/* \
+            --title "Bản Việt Hóa: ${{ steps.target.outputs.base_name }} (#${{ github.run_number }})" \
+            --notes "File APK **${{ steps.target.outputs.base_name }}_VietHoa_Universal.apk** đã được Việt hóa tự động, căn chỉnh zipalign và ký chuẩn RSA-2048 (v1/v2/v3) tương thích Android 11–16+."
